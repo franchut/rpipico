@@ -1,0 +1,9 @@
+{
+    "temperatura": 0.0,
+    "setpoint": 25.0,
+    "humedad": 0.0,
+    "periodo": 10,
+    "destello": 0,
+    "modo": "auto",
+    "rele": 0
+}

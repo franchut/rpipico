@@ -1,69 +1,164 @@
-# (C) Copyright Peter Hinch 2017-2019.
-# Released under the MIT licence.
-
-# This demo publishes to topic "result" and also subscribes to that topic.
-# This demonstrates bidirectional TLS communication.
-# You can also run the following on a PC to verify:
-# mosquitto_sub -h test.mosquitto.org -t result
-# To get mosquitto_sub to use a secure connection use this, offered by @gmrza:
-# mosquitto_sub -h <my local mosquitto server> -t result -u <username> -P <password> -p 8883
-
-# Public brokers https://github.com/mqtt/mqtt.github.io/wiki/public_brokers
-
-# red LED: ON == WiFi fail
-# green LED heartbeat: demonstrates scheduler is running.
-
+import asyncio
 from mqtt_as import MQTTClient
 from mqtt_local import config
-import uasyncio as asyncio
+import json
+import ubinascii
 import dht, machine
+from machine import unique_id, Pin
 
-d = dht.DHT22(machine.Pin(13))
+control_destello = False
 
-def sub_cb(topic, msg, retained):
-    print('Topic = {} -> Valor = {}'.format(topic.decode(), msg.decode()))
+pin_led_interno = machine.Pin("LED", Pin.OUT)
+pin_rele = machine.Pin(14, Pin.OUT)
 
-async def wifi_han(state):
-    print('Wifi is ', 'up' if state else 'down')
-    await asyncio.sleep(1)
+# Obtiene los bytes únicos del hardware, los convierte a hexadecimal y luego a string
+ID = ubinascii.hexlify(unique_id()).decode()
 
-# If you connect with clean_session True, must re-subscribe (MQTT spec 3.1.2.4)
-async def conn_han(client):
-    await client.subscribe('topico/temperatura', 1)
-    await client.subscribe('topico/humedad', 1)
+config["queue_len"] = 1  # Use event interface with default queue size
+config["ssl"] = True
+MQTTClient.DEBUG = True  # Optional: print diagnostic messages
+client = MQTTClient(config)
 
-async def main(client):
-    await client.connect()
-    n = 0
-    await asyncio.sleep(2)  # Give broker time
+d = dht.DHT11(machine.Pin(15))
+
+#Inicializar base de datos:
+
+def cargar_config():
+    try:
+        with open("basededatos.json", "r") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        # si no existe o está vacío
+        config = {
+            "setpoint": 25.0,
+            "periodo": 5,
+            "modo": "auto",
+            "rele": 0
+        }
+        guardar_params(config)
+
+    return config
+
+
+def guardar_params(config):
+    with open("basededatos.json", "w") as f:
+        json.dump(config, f)
+
+parametros = cargar_config()
+
+setpoint = parametros["setpoint"]
+periodo = parametros["periodo"]
+modo = parametros["modo"]
+rele = parametros["rele"]
+
+async def destello():
+
+    for _ in range(5):
+        pin_led_interno.toggle()
+        await asyncio.sleep(1)
+    pin_led_interno.off()
+
+async def control_rele():
+
+    while True:
+
+        try:
+            d.measure()
+            parametros["temperatura"] = d.temperature()
+        except OSError:
+            pass
+
+        if parametros["modo"] == "auto":
+            if parametros["temperatura"] > parametros["setpoint"]:
+                pin_rele.value(0)
+            else:
+                pin_rele.value(1)
+
+        elif parametros["modo"] == "manual":
+            if parametros["rele"] == "1":
+                pin_rele.value(0)
+            elif parametros["rele"] == "0":
+                pin_rele.value(1)
+
+        await asyncio.sleep(1)
+
+async def messages(client):  # Responde a mensajes entrantes
+    # If MQTT V5 is used this would read
+    # async for topic, msg, retained, properties in client.queue:
+    async for topic, msg, retained in client.queue:
+        topico = topic.decode()
+        mensaje = msg.decode()
+
+        if topico.endswith("/setpoint"):
+            setpoint = float(mensaje)
+            parametros["setpoint"] = setpoint
+            guardar_params(parametros)
+
+        if topico.endswith("/periodo"):
+            periodo = int(mensaje)
+            parametros["periodo"] = periodo
+            guardar_params(parametros)
+
+        if topico.endswith("/modo"):
+            modo = str(mensaje)
+            parametros["modo"] = modo
+            guardar_params(parametros)
+
+        if topico.endswith("/rele"):
+            rele = mensaje
+            parametros["rele"] = rele
+            guardar_params(parametros)
+
+        if topico.endswith("/destello"):
+            await asyncio.create_task(destello())
+
+async def up(client):  # Respond to connectivity being (re)established
+    while True:
+        await client.up.wait()  # Wait on an Event
+        client.up.clear()
+        await client.subscribe(f"{ID}/setpoint", 1)  # renew subscriptions
+        await client.subscribe(f"{ID}/destello", 1)
+        await client.subscribe(f"{ID}/rele", 1)
+        await client.subscribe(f"{ID}/periodo", 1)
+        await client.subscribe(f"{ID}/modo", 1)
+
+async def tarea_publicar(client):
     while True:
         try:
             d.measure()
-            try:
-                temperatura=d.temperature()
-                await client.publish('topico/temperatura', '{}'.format(temperatura), qos = 1)
-            except OSError as e:
-                print("sin sensor temperatura")
-            try:
-                humedad=d.humidity()
-                await client.publish('topico/humedad', '{}'.format(humedad), qos = 1)
-            except OSError as e:
-                print("sin sensor humedad")
-        except OSError as e:
-            print("sin sensor")
-        await asyncio.sleep(20)  # Broker is slow
+            t = d.temperature()
+            h = d.humidity()
 
-# Define configuration
-config['subs_cb'] = sub_cb
-config['connect_coro'] = conn_han
-config['wifi_coro'] = wifi_han
-config['ssl'] = True
+            data = {
+                "temperatura":t,
+                "humedad":h,
+                "rele": parametros["rele"],
+                "modo": parametros["modo"],
+                "periodo": parametros["periodo"],
+                "setpoint": parametros["setpoint"]
+            }
 
-# Set up client
-MQTTClient.DEBUG = True  # Optional
-client = MQTTClient(config)
+            await client.publish(ID, json.dumps(data), qos=1)
+
+            print("Publicado:", data)
+
+            await asyncio.sleep(parametros["periodo"])
+        except Exception as e:
+            print(f"Error en lectura/publicación: {e}")
+
+async def main(client):
+    print(f"\nID del dispositivo: {ID}")
+    client = MQTTClient(config)
+    await client.connect()
+
+    asyncio.create_task(up(client))
+    asyncio.create_task(messages(client))
+    asyncio.create_task(tarea_publicar(client))
+    asyncio.create_task(control_rele())
+    while True:
+        await asyncio.sleep(1)
+
 try:
     asyncio.run(main(client))
 finally:
-    client.close()
-    asyncio.new_event_loop()
+    asyncio.new_event_loop()  # Prevent LmacRxBlk:1 errors
